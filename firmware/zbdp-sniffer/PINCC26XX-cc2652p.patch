@@ -1,0 +1,18 @@
+--- ../contiki-ng/arch/cpu/simplelink-cc13xx-cc26xx/lib/coresdk_cc13xx_cc26xx/source/ti/drivers/pin/PINCC26XX.c	2026-12-10 02:52:23.438056708 +0000
++++ PINCC26XX.c	2026-12-10 02:52:23.388057063 +0000
+@@ -272,6 +272,15 @@
+             pinLowerBound = 5;
+             reservedPinMask |= 0x1F;
+             break;
++        case CHIP_TYPE_CC2652:
++            /* The CC2652P (e.g. Sonoff ZBDongle-P) reports CHIP_TYPE_CC2652;
++             * only FCFG1 USER_ID.PA tells it apart. Like the CC1352P its
++             * DIO0-DIO4 do not exist (26 GPIOs: DIO5-DIO30). */
++            if (ChipInfo_GetUserId() & 0x02000000) {
++                pinLowerBound = 5;
++                reservedPinMask |= 0x1F;
++            }
++            break;
+ #if defined(DeviceFamily_CC13X2X7) || defined(DeviceFamily_CC26X2X7)
+         /* The x7 parts have the pin-outs of their CC13x2/CC26x2 namesakes.
+          * Without these cases a CC1312R7 (DIO1-DIO30) got DIO0-DIO29. */

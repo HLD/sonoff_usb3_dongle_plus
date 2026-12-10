@@ -1,0 +1,28 @@
+--- ../contiki-ng/examples/sensniff/sensniff.c	2026-12-10 02:30:28.967807267 +0000
++++ sensniff.c	2026-12-10 03:16:51.977730623 +0000
+@@ -41,6 +41,9 @@
+ #include SENSNIFF_IO_DRIVER_H
+ 
+ #include <string.h>
++#if CONTIKI_TARGET_SIMPLELINK
++#include <ti/drivers/Power.h>
++#endif
+ #include <stdint.h>
+ #include <stdio.h>
+ /*---------------------------------------------------------------------------*/
+@@ -309,6 +312,15 @@
+ {
+   PROCESS_BEGIN();
+ 
++#if CONTIKI_TARGET_SIMPLELINK
++  /*
++   * ZBDongle-P (CC2652P on the cc1352p-2 board files): the low-power idle
++   * path never wakes up again and the watchdog resets the chip. A USB-powered
++   * sniffer has its radio always on anyway, so just stay in active mode.
++   */
++  Power_disablePolicy();
++#endif
++
+   /* Turn off RF frame filtering and H/W ACKs */
+   if(NETSTACK_RADIO.set_value(RADIO_PARAM_RX_MODE, 0) != RADIO_RESULT_OK) {
+     printf("sensniff: Error setting RF in promiscuous mode\n");

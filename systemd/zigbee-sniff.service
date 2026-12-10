@@ -1,0 +1,16 @@
+[Unit]
+Description=Zigbee / 802.15.4 passive sniffer (ZBDongle-P running sensniff)
+After=network.target
+
+[Service]
+# Adjust the paths; the service user needs access to the serial port.
+DynamicUser=yes
+SupplementaryGroups=dialout
+StateDirectory=zigbee-sniff
+ExecStart=/usr/bin/python3 /opt/zigbee-sniffer/zigbee_sniff.py --dir /var/lib/zigbee-sniff
+Restart=always
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

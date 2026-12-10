@@ -1,0 +1,20 @@
+# Captures contain other people's device addresses and network IDs: never commit them.
+*.pcap
+*.pcapng
+*.jsonl
+*.log
+capture/
+captures/
+pcap/
+frames/
+zigbee.json
+
+# Flash / NVRAM backups are specific to one physical dongle.
+backup/
+*.bin
+nvram*.json
+
+# Build output
+build/
+__pycache__/
+*.pyc
