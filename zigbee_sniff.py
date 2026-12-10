@@ -237,11 +237,13 @@ class Stats:
         self.pans = {}                         # pan -> {...}
         self.devs = {}                         # (pan, short) -> {...}
         self.recent = collections.deque()      # frame times for the rate
+        self.hist = collections.deque(maxlen=100000)  # (t, ch) for the last-hour counts
         self.dwell = collections.Counter()     # ch -> seconds listened
 
     def add(self, t, ch, rssi, lqi, r):
         self.total += 1
         self.recent.append(t)
+        self.hist.append((t, ch))
         c = self.chan.setdefault(ch, {"frames": 0, "last": 0, "rssi": collections.deque(maxlen=50)})
         c["frames"] += 1
         c["last"] = t
@@ -273,10 +275,15 @@ class Stats:
     def snapshot(self, now, ch, alive, err):
         while self.recent and now - self.recent[0] > 60:
             self.recent.popleft()
+        while self.hist and now - self.hist[0][0] > 3600:
+            self.hist.popleft()
+        hour = collections.Counter(c for _t, c in self.hist)
         med = lambda q: sorted(q)[len(q) // 2] if q else None
         return {
             "time": now, "channel": ch, "alive": alive, "error": err, "started": self.started,
             "frames_total": self.total, "frames_per_min": len(self.recent),
+            "frames_hour": len(self.hist),
+            "hour": {str(c): hour.get(c, 0) for c in range(11, 27)},
             "channels": {str(k): {"frames": v["frames"], "last": v["last"], "rssi_med": med(v["rssi"]),
                                   "listened_s": round(self.dwell[k])}
                          for k, v in sorted(self.chan.items())},
@@ -356,8 +363,11 @@ def main():
                 t = time.time()
                 if cmd == CMD_CHANNEL:
                     alive, ping_sent = True, None
-                    if rec and rec[0] != cur:
-                        err = "channel mismatch %d != %d" % (rec[0], cur)
+                    if rec and cur is not None and rec[0] != cur:
+                        # usually a late reply to a ping sent before the last channel change:
+                        # just say the channel again; the next reply confirms it
+                        sn.send(CMD_SET_CHANNEL, bytes((cur,)))
+                        ping_sent = time.time()
                 elif cmd == CMD_ERR:
                     err = "dongle refused command"
                 elif cmd == CMD_FRAME and len(rec) >= 5:

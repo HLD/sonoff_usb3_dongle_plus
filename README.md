@@ -24,7 +24,7 @@ The default `--port` is the dongle's `/dev/serial/by-id/...Sonoff_Zigbee_3.0_USB
 |---|---|
 | `<dir>/pcap/YYYY-MM-DD_HH.pcap` | Every frame, using `LINKTYPE_IEEE802_15_4_TAP` (channel, RSSI and LQI per packet). Opens in Wireshark. |
 | `<dir>/frames/YYYY-MM-DD.jsonl` | One line of decoded header fields per frame, meant as ML-ready training data. |
-| `/dev/shm/scanner/zigbee.json` | Live summary: current channel, frames/min, and networks (PAN, EPID) and devices seen. |
+| `/dev/shm/scanner/zigbee.json` | Live summary: current channel, frames/min, frames per channel over the last hour, and networks (PAN, EPID) and devices seen. |
 
 The decoded fields include:
 - **MAC header:** frame type, security and addressing flags, PAN IDs, addresses.
