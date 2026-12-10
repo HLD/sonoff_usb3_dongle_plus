@@ -11,11 +11,18 @@ last hour. Payloads stay encrypted; only the clear-text MAC and Zigbee NWK heade
 Writes:  <dir>/pcap/YYYY-MM-DD_HH.pcap    every frame, Wireshark-ready (LINKTYPE_IEEE802_15_4_TAP:
                                            carries channel, RSSI and LQI per packet)
          <dir>/frames/YYYY-MM-DD.jsonl    one line of header metadata per frame (training data)
+         <dir>/dwell/YYYY-MM-DD.jsonl     one line per channel visit: when, how long, frames heard
+         <dir>/findings/YYYY-MM-DD.jsonl  what zigbee_model.py's Scorer flagged (if it is installed)
          /dev/shm/scanner/zigbee.json     live status for web.py and the OLED
 """
 import argparse, collections, json, os, struct, time
 
 import serial
+
+try:                                    # optional: anomaly scoring (zigbee_model.py, same folder)
+    import zigbee_model
+except ImportError:
+    zigbee_model = None
 
 STATUS_DIR = "/dev/shm/scanner"
 PORT_GLOB = "/dev/serial/by-id/usb-ITead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_*-if00-port0"
@@ -87,7 +94,14 @@ def parse_frame(psdu):
                 o += 8
         if o > len(psdu):
             raise IndexError
-        if r["sec"]:                                   # MAC-layer security (rare in Zigbee)
+        if r["ver"] >= 1:
+            # Zigbee uses 2003 framing (version 0) and never MAC security. 2006+ framing with MAC
+            # security or a 6LoWPAN dispatch is how Thread (and so Matter) looks on the air.
+            pay = psdu[o:]
+            if ft == 1 and (r["sec"] or (pay and (pay[0] & 0xE0 == 0x60 or pay[0] in (0x41, 0x42)))):
+                r["proto"] = "6lowpan"
+            return r
+        if r["sec"]:                                   # MAC-layer security: not Zigbee
             return r
         body = psdu[o:]
         if ft == 0 and len(body) >= 4:                 # beacon
@@ -106,11 +120,13 @@ def parse_frame(psdu):
                 r["zb_depth"] = (bp[2] >> 3) & 0xF
                 r["zb_ed_cap"] = bool(bp[2] & 0x80)
                 r["epid"] = eui64(bp[3:11])
+                r["proto"] = "zigbee"
         elif ft == 3 and body:                         # MAC command
             r["mac_cmd"] = MAC_CMDS.get(body[0], body[0])
         elif ft == 1 and len(body) >= 8:               # data: Zigbee NWK header
             nfc = body[0] | body[1] << 8
             nt = nfc & 3
+            r["proto"] = "zigbee"
             r.update(nwk_type={0: "data", 1: "cmd", 3: "interpan"}.get(nt, nt), nwk_ver=(nfc >> 2) & 0xF)
             if nt == 3:
                 return r
@@ -148,6 +164,23 @@ def parse_frame(psdu):
     except (IndexError, struct.error):
         r["trunc"] = True
     return r
+
+
+class DailyLog:
+    """Append JSON lines to <folder>/YYYY-MM-DD.jsonl."""
+
+    def __init__(self, folder):
+        self.folder, self.f, self.name = folder, None, None
+        os.makedirs(folder, exist_ok=True)
+
+    def write(self, t, obj):
+        name = time.strftime("%Y-%m-%d", time.localtime(t)) + ".jsonl"
+        if name != self.name:
+            if self.f:
+                self.f.close()
+            self.f, self.name = open(os.path.join(self.folder, name), "a"), name
+        self.f.write(json.dumps(obj, separators=(",", ":")) + "\n")
+        self.f.flush()
 
 
 class Pcap:
@@ -239,6 +272,8 @@ class Stats:
         self.recent = collections.deque()      # frame times for the rate
         self.hist = collections.deque(maxlen=100000)  # (t, ch) for the last-hour counts
         self.dwell = collections.Counter()     # ch -> seconds listened
+        self.findings = collections.deque(maxlen=30)
+        self.model = None                      # Scorer.status()
 
     def add(self, t, ch, rssi, lqi, r):
         self.total += 1
@@ -256,7 +291,10 @@ class Stats:
         p.update(ch=ch, last=t)
         p["frames"] += 1
         p["rssi"].append(rssi)
-        p["types"][r.get("nwk_cmd") or r.get("mac_cmd") or r.get("nwk_type") or r["ftype"]] += 1
+        p["types"][r.get("nwk_cmd") or r.get("mac_cmd") or r.get("nwk_type")
+                   or ("secured" if r.get("sec") else r["ftype"])] += 1
+        if r.get("proto"):
+            p["proto"] = r["proto"]
         if r.get("epid"):
             p["epid"] = r["epid"]
         src = r.get("src")
@@ -288,7 +326,7 @@ class Stats:
                                   "listened_s": round(self.dwell[k])}
                          for k, v in sorted(self.chan.items())},
             "listened": {str(k): round(v) for k, v in sorted(self.dwell.items())},
-            "pans": [{"pan": k, "ch": v["ch"], "epid": v["epid"], "frames": v["frames"], "first": v["first"],
+            "pans": [{"pan": k, "ch": v["ch"], "epid": v["epid"], "proto": v.get("proto"), "frames": v["frames"], "first": v["first"],
                       "last": v["last"], "rssi_med": med(v["rssi"]),
                       "devices": sum(1 for (pp, _s) in self.devs if pp == k),
                       "types": dict(v["types"].most_common(8))}
@@ -296,6 +334,8 @@ class Stats:
             "devices": [{"pan": pp, "addr": s, "eui64": v["eui64"], "frames": v["frames"], "last": v["last"],
                          "rssi_med": med(v["rssi"]), "frame_ctr": v.get("frame_ctr")}
                         for (pp, s), v in sorted(self.devs.items(), key=lambda kv: -kv[1]["last"])[:40]],
+            "model": self.model,
+            "findings": list(self.findings)[::-1],
         }
 
 
@@ -338,26 +378,35 @@ def main():
 
     chans = [a.fixed] if a.fixed else parse_channels(a.channels)
     pcap = Pcap(os.path.join(a.dir, "pcap"))
-    fdir = os.path.join(a.dir, "frames")
-    os.makedirs(fdir, exist_ok=True)
+    frames, dwell_log, find_log = (DailyLog(os.path.join(a.dir, n)) for n in ("frames", "dwell", "findings"))
     stats, sn = Stats(), Sniffer(a.port or find_port())
-    frames_f, frames_name = None, None
+    scorer = None
+    if zigbee_model:
+        scorer = zigbee_model.Scorer(os.path.join(a.dir, "model"))
+        stats.model = scorer.status()
     err, alive = None, False
     ci, cur, until = -1, None, 0.0
-    last_ping, ping_sent, last_status, last_prune = 0.0, None, 0.0, 0.0
+    visit = None                                               # [ch, start, frames] of this channel visit
+    prev = None                                                # the channel before cur
+    last_ping, ping_sent, last_status, last_prune, last_reload = 0.0, None, 0.0, 0.0, time.time()
 
     while True:
         try:
             if sn.s is None or err:
+                visit = None                                   # a reopen resets the dongle
                 sn.open()
                 err, cur, until, ping_sent = None, None, 0.0, None
             now = time.time()
             if now >= until:                                   # next channel
+                if visit:
+                    dwell_log.write(now, {"t": round(visit[1], 3), "s": round(now - visit[1], 2),
+                                          "ch": visit[0], "frames": visit[2]})
+                visit = None
                 ci = (ci + 1) % len(chans)
                 ch = chans[ci]
                 busy = ch in stats.chan and now - stats.chan[ch]["last"] < 3600
                 sn.send(CMD_SET_CHANNEL, bytes((ch,)))
-                cur, until = ch, now + (a.active_dwell if busy or a.fixed else a.dwell)
+                prev, cur, until = cur, ch, now + (a.active_dwell if busy or a.fixed else a.dwell)
                 ping_sent = now                                # the SET reply doubles as a ping
             for cmd, rec in sn.records():
                 t = time.time()
@@ -368,23 +417,34 @@ def main():
                         # just say the channel again; the next reply confirms it
                         sn.send(CMD_SET_CHANNEL, bytes((cur,)))
                         ping_sent = time.time()
+                    elif rec and visit is None and rec[0] == cur:
+                        visit = [cur, t, 0]                    # the dongle confirmed: listening now
                 elif cmd == CMD_ERR:
                     err = "dongle refused command"
                 elif cmd == CMD_FRAME and len(rec) >= 5:
                     psdu, rssi, lqi = rec[:-2], struct.unpack("b", rec[-2:-1])[0], rec[-1] & 0x7F
                     r = parse_frame(psdu)
-                    stats.add(t, cur, rssi, lqi, r)
-                    pcap.write(t, psdu, cur, rssi, lqi)
-                    name = time.strftime("%Y-%m-%d", time.localtime(t)) + ".jsonl"
-                    if name != frames_name:
-                        if frames_f:
-                            frames_f.close()
-                        frames_f, frames_name = open(os.path.join(fdir, name), "a"), name
-                    row = {"t": round(t, 3), "ch": cur, "rssi": rssi, "lqi": lqi}
+                    # the serial link is in order: until the dongle confirms the new channel, frames
+                    # are still ones it heard on the previous channel
+                    fch = cur if visit or prev is None else prev
+                    stats.add(t, fch, rssi, lqi, r)
+                    pcap.write(t, psdu, fch, rssi, lqi)
+                    if visit:
+                        visit[2] += 1
+                    row = {"t": round(t, 3), "ch": fch, "rssi": rssi, "lqi": lqi}
+                    if fch != cur:
+                        row["late"] = True
                     row.update(r)
                     row["raw"] = psdu.hex()
-                    frames_f.write(json.dumps(row, separators=(",", ":")) + "\n")
-                    frames_f.flush()
+                    frames.write(t, row)
+                    if scorer:
+                        try:
+                            for f in scorer.score(row):
+                                find_log.write(t, f)
+                                stats.findings.append(f)
+                        except Exception as e:                 # a scoring bug must never stop the capture
+                            scorer.error = "scorer: %r" % e
+                            stats.model = scorer.status()
             now = time.time()
             if cur is not None:
                 stats.dwell[cur] += now - getattr(stats, "_tick", now)
@@ -397,9 +457,14 @@ def main():
             if now - last_status > 2:
                 write_status(stats.snapshot(now, cur, alive, err))
                 last_status = now
+            if scorer and now - last_reload > 60:              # pick up a retrained model
+                scorer.reload()
+                stats.model = scorer.status()
+                last_reload = now
             if now - last_prune > 3600:
                 prune(pcap.folder, PCAP_KEEP_DAYS)
-                prune(fdir, FRAMES_KEEP_DAYS)
+                for log in (frames, dwell_log, find_log):
+                    prune(log.folder, FRAMES_KEEP_DAYS)
                 last_prune = now
         except (serial.SerialException, OSError) as e:
             alive, err = False, "serial: %s" % e

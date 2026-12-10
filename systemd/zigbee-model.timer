@@ -1,0 +1,9 @@
+[Unit]
+Description=Retrain the Zigbee anomaly model every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:50
+Persistent=true
+
+[Install]
+WantedBy=timers.target

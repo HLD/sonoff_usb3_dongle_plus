@@ -1,0 +1,11 @@
+[Unit]
+Description=Retrain the Zigbee / 802.15.4 anomaly model (zigbee_model.py)
+
+[Service]
+# Adjust the paths to match zigbee-sniff.service; shares its state directory.
+Type=oneshot
+DynamicUser=yes
+StateDirectory=zigbee-sniff
+ExecStart=/usr/bin/python3 /opt/zigbee-sniffer/zigbee_model.py train --dir /var/lib/zigbee-sniff
+Nice=19
+IOSchedulingClass=idle

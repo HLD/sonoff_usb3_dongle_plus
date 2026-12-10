@@ -18,3 +18,11 @@ nvram*.json
 build/
 __pycache__/
 *.pyc
+
+# model output and logs hold observed network/device IDs
+dwell/
+findings/
+model/
+model.json
+status.json
+__pycache__/
